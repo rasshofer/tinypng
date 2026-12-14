@@ -1,52 +1,31 @@
 {
-  "name": "tinypng",
-  "version": "1.0.0",
-  "description": "A simple and tiny library for shrinking images using TinyPNG’s API",
-  "author": {
-    "name": "Thomas Rasshofer",
-    "email": "hello@thomasrasshofer.com",
-    "url": "https://thomasrasshofer.com/"
+  "name": "tinypng-monorepo",
+  "private": true,
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22"
   },
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git://github.com/rasshofer/tinypng.git"
-  },
-  "bugs": {
-    "url": "https://github.com/rasshofer/tinypng/issues"
-  },
-  "main": "dist/index.js",
-  "typings": "dist/index.d.ts",
-  "keywords": [
-    "tinypng"
-  ],
   "scripts": {
-    "prepare": "npm run clean && npm run build",
-    "clean": "rimraf 'dist' 'coverage'",
-    "build": "tsc --build --verbose",
-    "watch": "tsc --build --verbose --watch",
-    "lint": "eslint 'src/**/*.{js,ts}'",
-    "test": "jest --coverage"
-  },
-  "dependencies": {
-    "axios": "^0.26.1"
+    "clean": "pnpm -r clean",
+    "build": "pnpm -r build",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "test": "pnpm build && pnpm -r test",
+    "release": "pnpm clean && pnpm build && pnpm -r publish --access public"
   },
   "devDependencies": {
-    "@jest/globals": "^27.5.1",
-    "@types/jest": "^27.4.1",
-    "@types/node": "^17.0.22",
-    "@typescript-eslint/eslint-plugin": "^5.16.0",
-    "@typescript-eslint/parser": "^5.16.0",
-    "coveralls": "^2.11.5",
-    "eslint": "^8.11.0",
-    "eslint-config-airbnb-base": "^15.0.0",
-    "eslint-config-prettier": "^8.5.0",
-    "eslint-plugin-import": "^2.25.4",
-    "eslint-plugin-prettier": "^4.0.0",
-    "jest": "^27.5.1",
-    "prettier": "^2.6.0",
-    "rimraf": "^3.0.2",
-    "ts-jest": "^27.1.3",
-    "typescript": "^4.6.2"
+    "@eslint/js": "^10.0.1",
+    "@jest/globals": "^30.5.2",
+    "@types/node": "^22.20.8",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-prettier": "^5.5.7",
+    "globals": "^17.15.0",
+    "jest": "^30.5.2",
+    "prettier": "^3.10.3",
+    "rimraf": "^6.1.5",
+    "ts-jest": "^29.4.15",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.75.0"
   }
 }

@@ -1,0 +1,46 @@
+{
+  "name": "tinypng-cli",
+  "version": "1.0.0",
+  "description": "Handy command line tool for shrinking images using the TinyPNG API",
+  "author": {
+    "name": "Thomas Rasshofer",
+    "email": "hello@thomasrasshofer.com",
+    "url": "https://thomasrasshofer.com/"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rasshofer/tinypng.git",
+    "directory": "packages/tinypng-cli"
+  },
+  "bugs": {
+    "url": "https://github.com/rasshofer/tinypng/issues"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "tinypng": "dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "tinypng",
+    "shrinking",
+    "compression",
+    "cli"
+  ],
+  "scripts": {
+    "clean": "rimraf dist coverage tsconfig.tsbuildinfo",
+    "build": "tsc --build",
+    "watch": "tsc --build --watch",
+    "test": "jest --coverage"
+  },
+  "dependencies": {
+    "tinypng": "workspace:^"
+  }
+}

@@ -1,0 +1,7 @@
+packages:
+  - 'packages/*'
+minimumReleaseAgeExclude:
+  - prettier@3.10.3
+
+allowBuilds:
+  '@parcel/watcher': false

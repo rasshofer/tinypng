@@ -1,0 +1,37 @@
+{
+  "name": "tinypng",
+  "version": "1.1.0",
+  "description": "A simple and tiny library for shrinking images using TinyPNG’s API",
+  "author": {
+    "name": "Thomas Rasshofer",
+    "email": "hello@thomasrasshofer.com",
+    "url": "https://thomasrasshofer.com/"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rasshofer/tinypng.git",
+    "directory": "packages/tinypng"
+  },
+  "bugs": {
+    "url": "https://github.com/rasshofer/tinypng/issues"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "!dist/**/*.test.*"
+  ],
+  "keywords": [
+    "tinypng"
+  ],
+  "scripts": {
+    "clean": "rimraf dist coverage tsconfig.tsbuildinfo",
+    "build": "tsc --build",
+    "watch": "tsc --build --watch",
+    "test": "jest --coverage"
+  },
+  "dependencies": {
+    "axios": "^1.22.0"
+  }
+}
