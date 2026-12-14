@@ -5,14 +5,21 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { parseArgs, styleText } from 'node:util';
-import { Config, ResizeConfig, TinyPNG } from 'tinypng';
+import {
+  AccountError,
+  Config,
+  ConnectionError,
+  ResizeConfig,
+  ServerError,
+  TinyPNG,
+} from 'tinypng';
 
 export type Environment = {
   home: string;
   env: Record<string, string | undefined>;
   log: (message: string) => void;
   sleep: (ms: number) => Promise<unknown>;
-  createClient: (key: string) => Pick<TinyPNG, 'compress'>;
+  createClient: (key: string) => Pick<TinyPNG, 'compress' | 'validate'>;
 };
 
 type CacheMap = Record<string, string>;
@@ -173,58 +180,17 @@ const mapWithConcurrency = async <T, R>(
   return results;
 };
 
-type ApiError = {
-  isAxiosError?: boolean;
-  message?: string;
-  response?: {
-    status?: number;
-    data?: unknown;
-  };
-};
-
-const getErrorDetails = (
-  error: unknown,
-): { error?: string; message?: string } => {
-  let body = ((error ?? {}) as ApiError).response?.data;
-
-  if (body instanceof ArrayBuffer) {
-    body = Buffer.from(body);
-  }
-
-  if (Buffer.isBuffer(body)) {
-    try {
-      body = JSON.parse(body.toString('utf8'));
-    } catch {
-      body = undefined;
-    }
-  }
-
-  return body && typeof body === 'object' ? body : {};
-};
-
 // The API responds with 429 both when the monthly limit has been exceeded
 // (which retrying cannot fix) and when requests are being rate limited
-const isRetryable = (error: unknown): boolean => {
-  const { isAxiosError, response } = (error ?? {}) as ApiError;
-  const status = response?.status;
+const isRetryable = (error: unknown): boolean =>
+  error instanceof ConnectionError ||
+  error instanceof ServerError ||
+  (error instanceof AccountError &&
+    error.status === 429 &&
+    !/monthly/i.test(error.message));
 
-  if (isAxiosError !== true) {
-    return false;
-  }
-
-  if (status === 429) {
-    return !/monthly/i.test(getErrorDetails(error).message ?? '');
-  }
-
-  return status === undefined || status >= 500;
-};
-
-const describeError = (error: unknown): string => {
-  const reason =
-    getErrorDetails(error).message ?? ((error ?? {}) as ApiError).message;
-
-  return reason ? `: ${reason}` : '';
-};
+const describeError = (error: unknown): string =>
+  error instanceof Error && error.message ? `: ${error.message}` : '';
 
 const parseInteger = (
   name: string,
@@ -294,7 +260,9 @@ export const run = async (
     env = process.env,
     log = console.log,
     sleep = setTimeout,
-    createClient = (key: string) => new TinyPNG(key),
+    createClient = (key: string) =>
+      // Retries are handled below with a longer back-off
+      new TinyPNG(key, { retries: 0 }),
   } = environment;
 
   let values;
@@ -412,6 +380,18 @@ export const run = async (
   }
 
   const client = createClient(key);
+
+  try {
+    await client.validate();
+  } catch (error) {
+    // Other problems are reported (and retried) for each image below
+    if (error instanceof AccountError) {
+      log(
+        styleText(['bold', 'red'], `✘ Invalid API key${describeError(error)}`),
+      );
+      return 1;
+    }
+  }
 
   const compress = async (file: string) => {
     for (let attempt = 0; ; attempt += 1) {

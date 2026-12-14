@@ -1,9 +1,21 @@
 export type ClientOptions = {
+  /** Request timeout in milliseconds */
   timeout: number;
+  /** Number of retries for network problems and server errors */
+  retries: number;
+  /** Delay between retries in milliseconds */
+  retryDelay: number;
+  /** Proxy URL, e.g. `http://user:pass@192.168.0.1:8080` */
+  proxy: string;
 };
 
 export type ImageType =
-  'image/avif' | 'image/jxl' | 'image/webp' | 'image/jpeg' | 'image/png';
+  | 'image/avif'
+  | 'image/jxl'
+  | 'image/webp'
+  | 'image/jpeg'
+  | 'image/jpg'
+  | 'image/png';
 
 export type ResizeConfig = {
   method: 'scale' | 'fit' | 'cover' | 'thumb';
@@ -63,6 +75,8 @@ export type Result = {
   type: string;
   input: ImageInfo;
   output: ImageInfo & {
+    /** File extension matching the output type, e.g. `webp` */
+    extension: string;
     width: number;
     height: number;
   };
@@ -72,5 +86,9 @@ export type Result = {
 export type StoreResult = {
   location: string;
   input: ImageInfo;
+  compressionCount?: number;
+};
+
+export type ValidateResult = {
   compressionCount?: number;
 };

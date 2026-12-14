@@ -3,14 +3,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  jest,
-} from '@jest/globals';
-import { Config, Result } from 'tinypng';
+  AccountError,
+  ClientError,
+  ConnectionError,
+  Result,
+  ServerError,
+  TinyPNG,
+} from 'tinypng';
+import { afterEach, beforeEach, describe, expect, it, Mock, vi } from 'vitest';
 import { run } from '.';
 
 const ORIGINAL = Buffer.from('original image');
@@ -23,24 +23,25 @@ const toResult = (data: Buffer): Result => ({
   size: ORIGINAL.length,
   type: 'image/png',
   input: { size: ORIGINAL.length, type: 'image/png' },
-  output: { size: data.length, type: 'image/png', width: 1, height: 1 },
-});
-
-const apiError = (status: number | undefined, data?: unknown) => ({
-  isAxiosError: true,
-  message: 'Request failed',
-  response: status === undefined ? undefined : { status, data },
+  output: {
+    size: data.length,
+    type: 'image/png',
+    extension: 'png',
+    width: 1,
+    height: 1,
+  },
 });
 
 let home: string;
 let dir: string;
 let env: Record<string, string | undefined>;
 let output: string[];
-let sleep: jest.Mock<(ms: number) => Promise<unknown>>;
-let compress: jest.Mock<
-  (data: string | Buffer, config?: Config) => Promise<Result>
+let sleep: Mock<(ms: number) => Promise<unknown>>;
+let compress: Mock<TinyPNG['compress']>;
+let validate: Mock<TinyPNG['validate']>;
+let createClient: Mock<
+  (key: string) => { compress: typeof compress; validate: typeof validate }
 >;
-let createClient: jest.Mock<(key: string) => { compress: typeof compress }>;
 
 const cli = (...args: string[]) =>
   run(args, {
@@ -62,9 +63,10 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'tinypng-cli-images-'));
   env = {};
   output = [];
-  sleep = jest.fn(async () => undefined);
-  compress = jest.fn(async () => toResult(COMPRESSED));
-  createClient = jest.fn(() => ({ compress }));
+  sleep = vi.fn(async () => undefined);
+  compress = vi.fn(async () => toResult(COMPRESSED));
+  validate = vi.fn(async () => ({ compressionCount: 0 }));
+  createClient = vi.fn(() => ({ compress, validate }));
 
   await writeFile(join(home, '.tinypng'), 'home-key\n');
   await writeFile(join(dir, 'a.png'), ORIGINAL);
@@ -353,34 +355,36 @@ describe('tinypng-cli', () => {
   });
 
   describe('Errors', () => {
+    it('validates the API key before compressing', async () => {
+      validate.mockRejectedValue(
+        new AccountError('Credentials are invalid.', { status: 401 }),
+      );
+
+      expect(await cli(dir)).toBe(1);
+      expect(output.join('\n')).toContain(
+        'Invalid API key: Credentials are invalid.',
+      );
+      expect(compress).not.toHaveBeenCalled();
+    });
+
+    it('ignores other problems when validating the API key', async () => {
+      validate.mockRejectedValue(new ConnectionError('Error while connecting'));
+
+      expect(await cli(join(dir, 'a.png'))).toBe(0);
+      expect(compress).toHaveBeenCalledTimes(1);
+    });
+
     it('reports API errors', async () => {
       compress.mockRejectedValue(
-        apiError(401, {
-          error: 'Unauthorized',
-          message: 'Credentials are invalid.',
-        }),
+        new ClientError('Image requires flattening.', { status: 400 }),
       );
 
       expect(await cli(join(dir, 'a.png'))).toBe(1);
       expect(output.join('\n')).toContain(
-        `Compression failed for \`${join(dir, 'a.png')}\`: Credentials are invalid.`,
+        `Compression failed for \`${join(dir, 'a.png')}\`: Image requires flattening.`,
       );
       expect(compress).toHaveBeenCalledTimes(1);
       expect(await readFile(join(dir, 'a.png'))).toEqual(ORIGINAL);
-    });
-
-    it('reports API errors from binary responses', async () => {
-      compress.mockRejectedValue(
-        apiError(
-          400,
-          Buffer.from(
-            JSON.stringify({ error: 'BadRequest', message: 'Bad request.' }),
-          ),
-        ),
-      );
-
-      expect(await cli(join(dir, 'a.png'))).toBe(1);
-      expect(output.join('\n')).toContain(': Bad request.');
     });
 
     it('reports other errors', async () => {
@@ -392,12 +396,9 @@ describe('tinypng-cli', () => {
     });
 
     it.each([
-      ['network errors', apiError(undefined)],
-      ['server errors', apiError(503)],
-      [
-        'rate limiting',
-        apiError(429, { error: 'TooManyRequests', message: 'Slow down.' }),
-      ],
+      ['network errors', new ConnectionError('Error while connecting')],
+      ['server errors', new ServerError('Unavailable', { status: 503 })],
+      ['rate limiting', new AccountError('Slow down.', { status: 429 })],
     ])('retries %s with back-off', async (_, error) => {
       compress
         .mockRejectedValueOnce(error)
@@ -412,7 +413,9 @@ describe('tinypng-cli', () => {
     });
 
     it('gives up after three retries', async () => {
-      compress.mockRejectedValue(apiError(500));
+      compress.mockRejectedValue(
+        new ServerError('Internal error', { status: 500 }),
+      );
 
       expect(await cli(join(dir, 'a.png'))).toBe(1);
       expect(compress).toHaveBeenCalledTimes(4);
@@ -421,9 +424,8 @@ describe('tinypng-cli', () => {
 
     it('does not retry when the monthly limit has been exceeded', async () => {
       compress.mockRejectedValue(
-        apiError(429, {
-          error: 'TooManyRequests',
-          message: 'Your monthly limit has been exceeded',
+        new AccountError('Your monthly limit has been exceeded', {
+          status: 429,
         }),
       );
 

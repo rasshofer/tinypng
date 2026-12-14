@@ -1,5 +1,8 @@
 import { readFile } from 'fs/promises';
-import axios, { AxiosInstance, AxiosResponse } from 'axios';
+import { setTimeout } from 'timers/promises';
+import axios, { AxiosInstance, AxiosResponse, isAxiosError } from 'axios';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import { AccountError, ClientError, toError } from './errors';
 import {
   ClientOptions,
   Config,
@@ -7,10 +10,18 @@ import {
   ShrinkResult,
   StoreConfig,
   StoreResult,
+  ValidateResult,
 } from './types';
 
-const toBuffer = async (data: string | Buffer): Promise<Buffer> =>
-  typeof data === 'string' ? readFile(data) : data;
+const toBuffer = async (data: string | Uint8Array): Promise<Buffer> => {
+  if (typeof data === 'string') {
+    return readFile(data);
+  }
+
+  return Buffer.isBuffer(data)
+    ? data
+    : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+};
 
 const toNumber = (value: unknown): number | undefined =>
   value === undefined || value === null || value === ''
@@ -30,31 +41,19 @@ const toOptions = (config: Config) => ({
   transform: config.background ? { background: config.background } : undefined,
 });
 
-// Binary requests receive error bodies as buffers, so they are parsed into
-// the same JSON structure all other requests receive
-const parseErrorBody = (error: unknown): never => {
-  const response = (error as { response?: { data?: unknown } })?.response;
-
-  if (
-    response &&
-    (Buffer.isBuffer(response.data) || response.data instanceof ArrayBuffer)
-  ) {
-    try {
-      response.data = JSON.parse(
-        Buffer.from(response.data as Buffer).toString('utf8'),
-      );
-    } catch {
-      // Keep the original body if it is not JSON
-    }
-  }
-
-  throw error;
-};
+// Network problems and server errors are usually temporary
+const isRetryable = (error: unknown): boolean =>
+  isAxiosError(error) &&
+  (error.response === undefined || error.response.status >= 500);
 
 export class TinyPNG {
   private instance: AxiosInstance;
+  private retries: number;
+  private retryDelay: number;
 
   constructor(apiKey: string, options: Partial<ClientOptions> = {}) {
+    this.retries = options.retries ?? 1;
+    this.retryDelay = options.retryDelay ?? 500;
     this.instance = axios.create({
       baseURL: 'https://api.tinify.com',
       timeout: options.timeout ?? 60 * 1000,
@@ -62,51 +61,91 @@ export class TinyPNG {
         username: 'api',
         password: apiKey,
       },
+      ...(options.proxy
+        ? { proxy: false, httpsAgent: new HttpsProxyAgent(options.proxy) }
+        : {}),
     });
   }
 
+  private async request<T>(send: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await send();
+      } catch (error) {
+        if (attempt >= this.retries || !isRetryable(error)) {
+          throw toError(error);
+        }
+        await setTimeout(this.retryDelay);
+      }
+    }
+  }
+
   private async shrink(
-    data: string | Buffer,
+    data: string | Uint8Array,
   ): Promise<AxiosResponse<ShrinkResult>> {
     const isUrl = typeof data === 'string' && /^https?:\/\//i.test(data);
-    return this.instance.post<ShrinkResult>(
-      '/shrink',
-      isUrl
-        ? {
-            source: {
-              url: data,
-            },
-          }
-        : await toBuffer(data),
-      {
+    const body = isUrl
+      ? {
+          source: {
+            url: data,
+          },
+        }
+      : await toBuffer(data);
+
+    return this.request(() =>
+      this.instance.post<ShrinkResult>('/shrink', body, {
         headers: {
           'Content-Type': isUrl
             ? 'application/json'
             : 'application/octet-stream',
         },
-      },
+      }),
     );
   }
 
-  async compress(data: string | Buffer, config?: Config): Promise<Result> {
+  /**
+   * Checks whether the API key is valid without using up a compression
+   */
+  async validate(): Promise<ValidateResult> {
+    try {
+      await this.request(() => this.instance.post('/shrink'));
+    } catch (error) {
+      // Valid keys receive an error about the missing image, and keys that
+      // exceeded their monthly limit are still valid
+      if (
+        error instanceof ClientError ||
+        (error instanceof AccountError && error.status === 429)
+      ) {
+        return {
+          compressionCount: toNumber(
+            error.response?.headers['compression-count'],
+          ),
+        };
+      }
+      throw error;
+    }
+
+    return {};
+  }
+
+  async compress(data: string | Uint8Array, config?: Config): Promise<Result> {
     const {
       data: { input },
       headers: { location },
     } = await this.shrink(data);
 
-    const { data: output, headers } = config
-      ? await this.instance
-          .post(location, toOptions(config), {
+    const { data: output, headers } = await this.request(() =>
+      config
+        ? this.instance.post(location, toOptions(config), {
             responseType: 'arraybuffer',
           })
-          .catch(parseErrorBody)
-      : await this.instance
-          .get(location, {
+        : this.instance.get(location, {
             responseType: 'arraybuffer',
-          })
-          .catch(parseErrorBody);
+          }),
+    );
 
     const buffer = Buffer.from(output);
+    const type = String(headers['content-type'] ?? input.type);
 
     return {
       data: buffer,
@@ -115,7 +154,8 @@ export class TinyPNG {
       input,
       output: {
         size: buffer.length,
-        type: String(headers['content-type'] ?? input.type),
+        type,
+        extension: type.split('/')[1],
         width: Number(headers['image-width']),
         height: Number(headers['image-height']),
       },
@@ -124,7 +164,7 @@ export class TinyPNG {
   }
 
   async store(
-    data: string | Buffer,
+    data: string | Uint8Array,
     store: StoreConfig,
     config: Config = {},
   ): Promise<StoreResult> {
@@ -133,10 +173,12 @@ export class TinyPNG {
       headers: { location },
     } = await this.shrink(data);
 
-    const { headers } = await this.instance.post(location, {
-      ...toOptions(config),
-      store,
-    });
+    const { headers } = await this.request(() =>
+      this.instance.post(location, {
+        ...toOptions(config),
+        store,
+      }),
+    );
 
     return {
       location: String(headers.location),
@@ -146,4 +188,12 @@ export class TinyPNG {
   }
 }
 
+export {
+  AccountError,
+  ClientError,
+  ConnectionError,
+  ServerError,
+  TinyPNGError,
+} from './errors';
+export type { ErrorResponse } from './errors';
 export * from './types';

@@ -101,6 +101,7 @@ For converting images or storing them in the cloud, use the [`tinypng`](https://
   - Add `--concurrency` option and compress 5 images at a time instead of all at once
   - Retry requests failing due to network errors, server errors, or rate limiting
   - Show the actual error message when compression fails
+  - Validate the API key before compressing any images
   - Fix resizing by sending the appropriate resize method (`scale` for one dimension, `fit` for both)
   - Fix file names with spaces not being found
   - Fix images being compressed twice when addressed in different ways (e.g. `./a.png` and `a.png`)

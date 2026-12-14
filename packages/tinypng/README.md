@@ -34,7 +34,7 @@ const client = new TinyPNG('<YOUR API KEY>');
 })();
 ```
 
-AVIF, JPEG XL, WebP, JPEG, and PNG images are supported (HEIC images are compressed to JPEG).
+Images can be passed as a file path, a URL, or a `Buffer`/`Uint8Array`. AVIF, JPEG XL, WebP, JPEG, and PNG images are supported (HEIC images are compressed to JPEG).
 
 ## Result
 
@@ -42,19 +42,68 @@ AVIF, JPEG XL, WebP, JPEG, and PNG images are supported (HEIC images are compres
 {
   data: Buffer, // The compressed image
   input: { size: 207565, type: 'image/jpeg' },
-  output: { size: 46480, type: 'image/jpeg', width: 530, height: 300 },
+  output: {
+    size: 46480,
+    type: 'image/jpeg',
+    extension: 'jpeg',
+    width: 530,
+    height: 300,
+  },
   compressionCount: 42, // Number of compressions this month
   size: 207565, // Same as `input.size` (kept for backwards compatibility)
   type: 'image/jpeg', // Same as `input.type` (kept for backwards compatibility)
 }
 ```
 
-## Timeout
-
-Requests time out after 60 seconds by default. You may provide a custom timeout (in milliseconds) when creating the client.
+## Options
 
 ```ts
-const client = new TinyPNG('<YOUR API KEY>', { timeout: 120 * 1000 });
+const client = new TinyPNG('<YOUR API KEY>', {
+  timeout: 120 * 1000, // Request timeout in milliseconds (defaults to 60 seconds)
+  retries: 3, // Retries for network problems and server errors (defaults to 1)
+  retryDelay: 1000, // Delay between retries in milliseconds (defaults to 500)
+  proxy: 'http://user:pass@192.168.0.1:8080', // Proxy for all requests
+});
+```
+
+## Validating API keys
+
+`validate()` checks whether an API key is valid without using up a compression. It throws an `AccountError` for invalid keys. Keys that exceeded their monthly limit are still considered valid.
+
+```ts
+(async () => {
+  const { compressionCount } = await client.validate();
+  console.log(compressionCount); // Number of compressions this month
+})();
+```
+
+## Errors
+
+All API errors extend `TinyPNGError`, which provides the HTTP `status`, the error `type` reported by the API, and its `message`.
+
+| Error             | Reason                                                                 |
+| ----------------- | ---------------------------------------------------------------------- |
+| `AccountError`    | Invalid API key (401) or exceeded monthly limit or rate limiting (429) |
+| `ClientError`     | Invalid request, e.g. an unsupported image (other 4xx)                 |
+| `ServerError`     | Temporary API problem (5xx), retried automatically                     |
+| `ConnectionError` | Network problem or timeout, retried automatically                      |
+
+```ts
+import { AccountError, ClientError, TinyPNG } from 'tinypng';
+
+(async () => {
+  try {
+    await client.compress('./some-file.png');
+  } catch (error) {
+    if (error instanceof AccountError) {
+      console.log('Check your API key and limits:', error.message);
+    } else if (error instanceof ClientError) {
+      console.log('Check your image and options:', error.message);
+    } else {
+      throw error;
+    }
+  }
+})();
 ```
 
 ## Resizing images
@@ -163,6 +212,13 @@ Instead of returning the compressed image, it can be stored in Amazon S3 or Goog
 
 ## Changelog
 
+- 1.2.0
+  - Add typed errors (`AccountError`, `ClientError`, `ServerError`, and `ConnectionError`) – `error.response` is still available but deprecated
+  - Add `validate` method for checking API keys without using up a compression
+  - Retry requests failing due to network problems or server errors (`retries` and `retryDelay` options)
+  - Add `proxy` option
+  - Add support for `Uint8Array` input and the `image/jpg` type
+  - Add `output.extension` to the result
 - 1.1.0
   - Add support for converting images (`convert` and `background` options)
   - Add support for storing images in Amazon S3 and Google Cloud Storage (`store` method)
