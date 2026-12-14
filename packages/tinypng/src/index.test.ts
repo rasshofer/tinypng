@@ -1,7 +1,8 @@
 import { readFile } from 'fs/promises';
-import axios, { AxiosError, AxiosInstance, AxiosResponse } from 'axios';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createServer, IncomingHttpHeaders, Server } from 'http';
+import { AddressInfo } from 'net';
+import nock from 'nock';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AccountError,
   ClientError,
@@ -11,11 +12,8 @@ import {
   TinyPNGError,
 } from '.';
 
-const createMock = vi.spyOn(axios, 'create');
-const postMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
-const getMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
-
-const OUTPUT_URL = 'https://api.tinify.com/output/2xnsp7jn34e5.jpg';
+const OUTPUT_PATH = '/output/2xnsp7jn34e5.jpg';
+const OUTPUT_URL = `https://api.tinify.com${OUTPUT_PATH}`;
 
 const OUTPUT_HEADERS = {
   'content-type': 'image/webp',
@@ -24,42 +22,16 @@ const OUTPUT_HEADERS = {
   'compression-count': '42',
 };
 
-const mockShrink = () =>
-  postMock.mockResolvedValueOnce({
-    data: {
-      input: {
-        size: 207565,
-        type: 'image/jpeg',
-      },
-    },
-    headers: {
-      location: OUTPUT_URL,
-    },
-  });
-
-const apiError = (
-  status?: number,
-  data?: unknown,
-  headers: Record<string, string> = {},
-) =>
-  new AxiosError(
-    'Request failed',
-    status === undefined ? 'ECONNRESET' : 'ERR_BAD_RESPONSE',
-    undefined,
-    undefined,
-    status === undefined
-      ? undefined
-      : ({ status, data, headers } as AxiosResponse),
-  );
+const INPUT = {
+  size: 207565,
+  type: 'image/jpeg',
+};
 
 const EXPECTED_RESULT = {
   data: Buffer.from('output'),
   size: 207565,
   type: 'image/jpeg',
-  input: {
-    size: 207565,
-    type: 'image/jpeg',
-  },
+  input: INPUT,
   output: {
     size: 6,
     type: 'image/webp',
@@ -70,114 +42,148 @@ const EXPECTED_RESULT = {
   compressionCount: 42,
 };
 
+type Request = { headers: Record<string, string>; body: unknown };
+
+const api = () => nock('https://api.tinify.com');
+
+const parse = (body: string): unknown => {
+  try {
+    return JSON.parse(body);
+  } catch {
+    return body;
+  }
+};
+
+// Records the requests intercepted by a scope
+const record = (scope: nock.Scope, requests: Request[] = []) =>
+  scope.on('request', (req, _, body: string) => {
+    requests.push({
+      headers: Object.fromEntries(
+        new Headers(
+          req.headers as unknown as ConstructorParameters<typeof Headers>[0],
+        ),
+      ),
+      body: parse(body),
+    });
+  });
+
+const mockShrink = (requests?: Request[]) =>
+  record(
+    api()
+      .post('/shrink')
+      .reply(201, { input: INPUT }, { location: OUTPUT_URL }),
+    requests,
+  );
+
+const mockOutput = (method: 'get' | 'post', requests?: Request[]) =>
+  record(
+    api()
+      [method](OUTPUT_PATH)
+      .reply(200, Buffer.from('output'), OUTPUT_HEADERS),
+    requests,
+  );
+
 beforeEach(() => {
-  createMock.mockReset();
-  postMock.mockReset();
-  getMock.mockReset();
-  createMock.mockReturnValue({
-    post: postMock,
-    get: getMock,
-  } as unknown as AxiosInstance);
+  nock.disableNetConnect();
+  nock.enableNetConnect('127.0.0.1');
+});
+
+afterEach(() => {
+  nock.cleanAll();
+  nock.enableNetConnect();
+  vi.unstubAllEnvs();
 });
 
 describe('TinyPNG', () => {
   describe('Client', () => {
-    it('uses a 60 second timeout by default', () => {
-      new TinyPNG('abc123');
-      expect(createMock).toHaveBeenCalledWith({
-        baseURL: 'https://api.tinify.com',
-        timeout: 60000,
-        auth: {
-          username: 'api',
-          password: 'abc123',
-        },
-      });
-    });
+    it('authenticates with the API key', async () => {
+      const requests: Request[] = [];
+      mockShrink(requests);
+      mockOutput('get');
 
-    it('supports a custom timeout', () => {
-      new TinyPNG('abc123', { timeout: 1000 });
-      expect(createMock).toHaveBeenCalledWith(
-        expect.objectContaining({ timeout: 1000 }),
+      await new TinyPNG('abc123').compress(Buffer.from('image'));
+
+      expect(requests[0].headers.authorization).toBe(
+        `Basic ${Buffer.from('api:abc123').toString('base64')}`,
       );
     });
 
-    it('supports proxies', () => {
-      new TinyPNG('abc123', { proxy: 'http://user:pass@localhost:8080' });
-      expect(createMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          proxy: false,
-          httpsAgent: expect.any(HttpsProxyAgent),
-        }),
+    it('supports a custom timeout', async () => {
+      api().post('/shrink').delay(200).reply(201, { input: INPUT });
+
+      const client = new TinyPNG('abc123', { timeout: 20, retries: 0 });
+      const error = await client.compress(Buffer.from('image')).catch((e) => e);
+
+      expect(error).toBeInstanceOf(ConnectionError);
+      expect(error.message).toBe(
+        'Error while connecting: timeout of 20ms exceeded',
       );
     });
   });
 
   describe('Sources', () => {
-    beforeEach(() => {
-      mockShrink();
-      getMock.mockResolvedValueOnce({
-        data: Buffer.from('output'),
-        headers: OUTPUT_HEADERS,
-      });
-    });
-
     it('uploads URLs as JSON', async () => {
+      const requests: Request[] = [];
+      mockShrink(requests);
+      mockOutput('get');
+
       const client = new TinyPNG('abc123');
       const result = await client.compress('http://example.com/example.jpg');
 
       expect(result).toEqual(EXPECTED_RESULT);
-      expect(postMock).toHaveBeenCalledWith(
-        '/shrink',
-        {
-          source: {
-            url: 'http://example.com/example.jpg',
-          },
+      expect(requests[0].headers['content-type']).toBe('application/json');
+      expect(requests[0].body).toEqual({
+        source: {
+          url: 'http://example.com/example.jpg',
         },
-        { headers: { 'Content-Type': 'application/json' } },
-      );
-      expect(getMock).toHaveBeenCalledWith(OUTPUT_URL, {
-        responseType: 'arraybuffer',
       });
     });
 
     it('uploads buffers as binary', async () => {
+      const requests: Request[] = [];
+      mockShrink(requests);
+      mockOutput('get');
+
       const client = new TinyPNG('abc123');
       const result = await client.compress(Buffer.from('image'));
 
       expect(result).toEqual(EXPECTED_RESULT);
-      expect(postMock).toHaveBeenCalledWith('/shrink', Buffer.from('image'), {
-        headers: { 'Content-Type': 'application/octet-stream' },
-      });
+      expect(requests[0].headers['content-type']).toBe(
+        'application/octet-stream',
+      );
+      expect(requests[0].body).toBe('image');
     });
 
     it('uploads typed arrays as binary', async () => {
+      const requests: Request[] = [];
+      mockShrink(requests);
+      mockOutput('get');
+
       const client = new TinyPNG('abc123');
       await client.compress(new TextEncoder().encode('_image_').subarray(1, 6));
 
-      expect(postMock).toHaveBeenCalledWith('/shrink', Buffer.from('image'), {
-        headers: { 'Content-Type': 'application/octet-stream' },
-      });
+      expect(requests[0].body).toBe('image');
     });
 
     it('uploads files as binary', async () => {
+      const requests: Request[] = [];
+      mockShrink(requests);
+      mockOutput('get');
+
       const client = new TinyPNG('abc123');
       await client.compress(__filename);
 
-      expect(postMock).toHaveBeenCalledWith(
-        '/shrink',
-        await readFile(__filename),
-        { headers: { 'Content-Type': 'application/octet-stream' } },
-      );
+      expect(requests[0].body).toBe(await readFile(__filename, 'utf8'));
     });
   });
 
   describe('Options', () => {
+    let requests: Request[];
+
     beforeEach(() => {
+      requests = [];
       mockShrink();
-      postMock.mockResolvedValueOnce({
-        data: Buffer.from('output'),
-        headers: OUTPUT_HEADERS,
-      });
+      mockOutput('post', requests);
     });
 
     it('preserves metadata', async () => {
@@ -187,14 +193,9 @@ describe('TinyPNG', () => {
       });
 
       expect(result).toEqual(EXPECTED_RESULT);
-      expect(postMock).toHaveBeenNthCalledWith(
-        2,
-        OUTPUT_URL,
-        {
-          preserve: ['copyright'],
-        },
-        { responseType: 'arraybuffer' },
-      );
+      expect(requests[0].body).toEqual({
+        preserve: ['copyright'],
+      });
     });
 
     it('resizes images', async () => {
@@ -206,19 +207,14 @@ describe('TinyPNG', () => {
         preserve: ['copyright'],
       });
 
-      expect(postMock).toHaveBeenNthCalledWith(
-        2,
-        OUTPUT_URL,
-        {
-          resize: {
-            method: 'fit',
-            width: 123,
-            height: 456,
-          },
-          preserve: ['copyright'],
+      expect(requests[0].body).toEqual({
+        resize: {
+          method: 'fit',
+          width: 123,
+          height: 456,
         },
-        { responseType: 'arraybuffer' },
-      );
+        preserve: ['copyright'],
+      });
     });
 
     it('converts images', async () => {
@@ -227,14 +223,9 @@ describe('TinyPNG', () => {
         convert: ['image/avif', 'image/webp'],
       });
 
-      expect(postMock).toHaveBeenNthCalledWith(
-        2,
-        OUTPUT_URL,
-        {
-          convert: { type: ['image/avif', 'image/webp'] },
-        },
-        { responseType: 'arraybuffer' },
-      );
+      expect(requests[0].body).toEqual({
+        convert: { type: ['image/avif', 'image/webp'] },
+      });
     });
 
     it('converts transparent images with a background', async () => {
@@ -244,26 +235,19 @@ describe('TinyPNG', () => {
         background: '#ff0000',
       });
 
-      expect(postMock).toHaveBeenNthCalledWith(
-        2,
-        OUTPUT_URL,
-        {
-          convert: { type: 'image/jpeg' },
-          transform: { background: '#ff0000' },
-        },
-        { responseType: 'arraybuffer' },
-      );
+      expect(requests[0].body).toEqual({
+        convert: { type: 'image/jpeg' },
+        transform: { background: '#ff0000' },
+      });
     });
   });
 
   describe('Errors', () => {
     it('throws account errors for invalid keys', async () => {
-      postMock.mockRejectedValueOnce(
-        apiError(401, {
-          error: 'Unauthorized',
-          message: 'Credentials are invalid.',
-        }),
-      );
+      api().post('/shrink').reply(401, {
+        error: 'Unauthorized',
+        message: 'Credentials are invalid.',
+      });
 
       const client = new TinyPNG('abc123');
       const error = await client.compress(Buffer.from('image')).catch((e) => e);
@@ -276,22 +260,14 @@ describe('TinyPNG', () => {
         status: 401,
         type: 'Unauthorized',
       });
-      expect(postMock).toHaveBeenCalledTimes(1);
     });
 
-    it('parses binary error bodies', async () => {
+    it('throws client errors for invalid requests', async () => {
       mockShrink();
-      postMock.mockRejectedValueOnce(
-        apiError(
-          400,
-          Buffer.from(
-            JSON.stringify({
-              error: 'Flattening required',
-              message: 'Image requires flattening',
-            }),
-          ),
-        ),
-      );
+      api().post(OUTPUT_PATH).reply(400, {
+        error: 'Flattening required',
+        message: 'Image requires flattening',
+      });
 
       const client = new TinyPNG('abc123');
       const error = await client
@@ -313,30 +289,30 @@ describe('TinyPNG', () => {
       });
     });
 
-    it('keeps binary error bodies that are not JSON', async () => {
+    it('keeps error bodies that are not JSON', async () => {
       mockShrink();
-      getMock.mockRejectedValueOnce(apiError(502, Buffer.from('Bad Gateway')));
+      api().get(OUTPUT_PATH).reply(502, 'Bad Gateway');
 
       const client = new TinyPNG('abc123', { retries: 0 });
       const error = await client.compress(Buffer.from('image')).catch((e) => e);
 
       expect(error).toBeInstanceOf(ServerError);
       expect(error).toMatchObject({
-        message: 'Request failed',
+        message: 'Request failed with status code 502',
         status: 502,
         response: { status: 502, data: Buffer.from('Bad Gateway') },
       });
     });
 
     it('throws connection errors for network problems', async () => {
-      postMock.mockRejectedValue(apiError());
+      api().post('/shrink').twice().replyWithError('socket hang up');
 
       const client = new TinyPNG('abc123', { retryDelay: 0 });
       const error = await client.compress(Buffer.from('image')).catch((e) => e);
 
       expect(error).toBeInstanceOf(ConnectionError);
-      expect(error.message).toBe('Error while connecting: Request failed');
-      expect(postMock).toHaveBeenCalledTimes(2);
+      expect(error.message).toBe('Error while connecting: socket hang up');
+      expect(nock.isDone()).toBe(true);
     });
 
     it('passes through errors not caused by the API', async () => {
@@ -345,75 +321,77 @@ describe('TinyPNG', () => {
       await expect(client.compress('./does-not-exist.png')).rejects.toThrow(
         'ENOENT',
       );
-      expect(postMock).not.toHaveBeenCalled();
     });
   });
 
   describe('Retries', () => {
     it('retries server errors once', async () => {
       mockShrink();
-      getMock.mockRejectedValueOnce(apiError(503)).mockResolvedValueOnce({
-        data: Buffer.from('output'),
-        headers: OUTPUT_HEADERS,
-      });
+      api().get(OUTPUT_PATH).reply(503);
+      mockOutput('get');
 
       const client = new TinyPNG('abc123', { retryDelay: 0 });
 
       expect(await client.compress(Buffer.from('image'))).toEqual(
         EXPECTED_RESULT,
       );
-      expect(getMock).toHaveBeenCalledTimes(2);
+      expect(nock.isDone()).toBe(true);
     });
 
     it('supports a custom number of retries', async () => {
-      postMock.mockRejectedValue(apiError(500));
+      const scope = api().post('/shrink').times(4).reply(500);
 
       const client = new TinyPNG('abc123', { retries: 3, retryDelay: 0 });
 
       await expect(client.compress(Buffer.from('image'))).rejects.toThrow(
         ServerError,
       );
-      expect(postMock).toHaveBeenCalledTimes(4);
+      expect(scope.isDone()).toBe(true);
     });
 
     it('does not retry client errors', async () => {
-      postMock.mockRejectedValue(apiError(415, { message: 'Unsupported' }));
+      const scope = api()
+        .post('/shrink')
+        .times(2)
+        .reply(415, { message: 'Unsupported' });
 
       const client = new TinyPNG('abc123', { retryDelay: 0 });
 
       await expect(client.compress(Buffer.from('image'))).rejects.toThrow(
         ClientError,
       );
-      expect(postMock).toHaveBeenCalledTimes(1);
+      expect(scope.pendingMocks()).toHaveLength(1);
     });
   });
 
   describe('Validate', () => {
     it('accepts valid keys', async () => {
-      postMock.mockRejectedValueOnce(
-        apiError(
-          400,
-          { error: 'Input missing', message: 'Input file is empty.' },
-          { 'compression-count': '3' },
-        ),
+      const requests: Request[] = [];
+      record(
+        api()
+          .post('/shrink')
+          .reply(
+            400,
+            { error: 'Input missing', message: 'Input file is empty.' },
+            { 'compression-count': '3' },
+          ),
+        requests,
       );
 
       const client = new TinyPNG('abc123');
 
       expect(await client.validate()).toEqual({ compressionCount: 3 });
-      expect(postMock).toHaveBeenCalledWith('/shrink');
+      expect(requests[0].body).toBe('');
     });
 
     it('accepts keys that exceeded their monthly limit', async () => {
-      postMock.mockRejectedValueOnce(
-        apiError(
-          429,
-          {
-            error: 'Too many requests',
-            message: 'Your monthly limit has been exceeded.',
-          },
-          { 'compression-count': '500' },
-        ),
+      api().post('/shrink').reply(
+        429,
+        {
+          error: 'Too many requests',
+          message: 'Your monthly limit has been exceeded.',
+        },
+        { 'compression-count': '500' },
       );
 
       const client = new TinyPNG('abc123');
@@ -422,12 +400,10 @@ describe('TinyPNG', () => {
     });
 
     it('rejects invalid keys', async () => {
-      postMock.mockRejectedValueOnce(
-        apiError(401, {
-          error: 'Unauthorized',
-          message: 'Credentials are invalid.',
-        }),
-      );
+      api().post('/shrink').reply(401, {
+        error: 'Unauthorized',
+        message: 'Credentials are invalid.',
+      });
 
       const client = new TinyPNG('abc123');
 
@@ -437,14 +413,19 @@ describe('TinyPNG', () => {
 
   describe('Store', () => {
     it('stores images in cloud storage', async () => {
+      const requests: Request[] = [];
       mockShrink();
-      postMock.mockResolvedValueOnce({
-        data: { status: 'success' },
-        headers: {
-          location: 'https://storage.googleapis.com/bucket/image.webp',
-          'compression-count': '7',
-        },
-      });
+      record(
+        api().post(OUTPUT_PATH).reply(
+          200,
+          { status: 'success' },
+          {
+            location: 'https://storage.googleapis.com/bucket/image.webp',
+            'compression-count': '7',
+          },
+        ),
+        requests,
+      );
 
       const client = new TinyPNG('abc123');
       const result = await client.store(
@@ -459,13 +440,10 @@ describe('TinyPNG', () => {
 
       expect(result).toEqual({
         location: 'https://storage.googleapis.com/bucket/image.webp',
-        input: {
-          size: 207565,
-          type: 'image/jpeg',
-        },
+        input: INPUT,
         compressionCount: 7,
       });
-      expect(postMock).toHaveBeenNthCalledWith(2, OUTPUT_URL, {
+      expect(requests[0].body).toEqual({
         convert: { type: 'image/webp' },
         store: {
           service: 'gcs',
@@ -473,6 +451,72 @@ describe('TinyPNG', () => {
           path: 'bucket/image.webp',
         },
       });
+    });
+  });
+
+  describe('Proxy', () => {
+    let proxy: Server;
+    let proxyUrl: string;
+    let tunnels: { url?: string; headers: IncomingHttpHeaders }[];
+
+    beforeEach(async () => {
+      nock.restore();
+      tunnels = [];
+      proxy = createServer();
+      proxy.on('connect', (req, socket) => {
+        tunnels.push({ url: req.url, headers: req.headers });
+        socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      });
+      await new Promise<void>((resolve) =>
+        proxy.listen(0, '127.0.0.1', resolve),
+      );
+      proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    });
+
+    afterEach(async () => {
+      await new Promise((resolve) => proxy.close(resolve));
+      nock.activate();
+    });
+
+    it('tunnels requests through the proxy', async () => {
+      const client = new TinyPNG('abc123', {
+        proxy: proxyUrl.replace('//', '//user:p%40ss@'),
+        retries: 0,
+      });
+      const error = await client.validate().catch((e) => e);
+
+      expect(error).toBeInstanceOf(ConnectionError);
+      expect(error.message).toBe(
+        'Error while connecting: Proxy responded with status code 403',
+      );
+      expect(tunnels).toEqual([
+        {
+          url: 'api.tinify.com:443',
+          headers: expect.objectContaining({
+            host: 'api.tinify.com:443',
+            'proxy-authorization': `Basic ${Buffer.from('user:p@ss').toString('base64')}`,
+          }),
+        },
+      ]);
+    });
+
+    it('uses the HTTPS_PROXY environment variable', async () => {
+      vi.stubEnv('HTTPS_PROXY', proxyUrl);
+
+      await new TinyPNG('abc123', { retries: 0 }).validate().catch(() => {});
+
+      expect(tunnels).toHaveLength(1);
+    });
+
+    it('respects the NO_PROXY environment variable', () => {
+      vi.stubEnv('HTTPS_PROXY', proxyUrl);
+      vi.stubEnv('NO_PROXY', 'localhost,.tinify.com');
+
+      const client = new TinyPNG('abc123');
+
+      expect(
+        (client as unknown as { options: { agent?: unknown } }).options.agent,
+      ).toBeUndefined();
     });
   });
 });

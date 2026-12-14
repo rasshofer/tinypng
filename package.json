@@ -21,6 +21,7 @@
     "eslint-config-prettier": "^10.2.0",
     "eslint-plugin-prettier": "^5.5.7",
     "globals": "^17.15.0",
+    "nock": "^15.0.7",
     "prettier": "^3.10.3",
     "rimraf": "^6.1.5",
     "typescript": "~6.0.3",

@@ -62,7 +62,7 @@ const client = new TinyPNG('<YOUR API KEY>', {
   timeout: 120 * 1000, // Request timeout in milliseconds (defaults to 60 seconds)
   retries: 3, // Retries for network problems and server errors (defaults to 1)
   retryDelay: 1000, // Delay between retries in milliseconds (defaults to 500)
-  proxy: 'http://user:pass@192.168.0.1:8080', // Proxy for all requests
+  proxy: 'http://user:pass@192.168.0.1:8080', // Proxy (defaults to the HTTPS_PROXY environment variable)
 });
 ```
 
@@ -212,6 +212,9 @@ Instead of returning the compressed image, it can be stored in Amazon S3 or Goog
 
 ## Changelog
 
+- 1.2.1
+  - Remove all dependencies in favor of Node.js built-ins
+  - Respect the `NO_PROXY` environment variable in addition to `HTTPS_PROXY`
 - 1.2.0
   - Add typed errors (`AccountError`, `ClientError`, `ServerError`, and `ConnectionError`) – `error.response` is still available but deprecated
   - Add `validate` method for checking API keys without using up a compression

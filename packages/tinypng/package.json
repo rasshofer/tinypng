@@ -1,6 +1,6 @@
 {
   "name": "tinypng",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "A simple and tiny library for shrinking images using TinyPNG’s API",
   "author": {
     "name": "Thomas Rasshofer",
@@ -30,9 +30,5 @@
     "build": "tsc --build",
     "watch": "tsc --build --watch",
     "test": "vitest run --coverage"
-  },
-  "dependencies": {
-    "axios": "^1.22.0",
-    "https-proxy-agent": "^7.0.6"
   }
 }

@@ -1,5 +1,3 @@
-import { isAxiosError } from 'axios';
-
 export type ErrorResponse = {
   status: number;
   data: unknown;
@@ -45,22 +43,13 @@ export class ServerError extends TinyPNGError {}
 /** Network problems and timeouts */
 export class ConnectionError extends TinyPNGError {}
 
-// Binary requests receive error bodies as buffers, so they are parsed into
-// the same JSON structure all other requests receive
-const parseBody = (data: unknown): unknown => {
-  if (data instanceof ArrayBuffer) {
-    data = Buffer.from(data);
+const parseBody = (body: Buffer): unknown => {
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    // Keep the original body if it is not JSON
+    return body;
   }
-
-  if (Buffer.isBuffer(data)) {
-    try {
-      return JSON.parse(data.toString('utf8'));
-    } catch {
-      // Keep the original body if it is not JSON
-    }
-  }
-
-  return data;
 };
 
 const getErrorClass = (status: number): typeof TinyPNGError => {
@@ -79,29 +68,25 @@ const getErrorClass = (status: number): typeof TinyPNGError => {
   return TinyPNGError;
 };
 
-export const toError = (error: unknown): unknown => {
-  if (!isAxiosError(error)) {
-    return error;
-  }
-
-  if (!error.response) {
-    return new ConnectionError(`Error while connecting: ${error.message}`, {
-      cause: error,
-    });
-  }
-
-  const { status, headers } = error.response;
-  const data = parseBody(error.response.data);
+export const toError = (response: {
+  status: number;
+  headers: Record<string, unknown>;
+  body: Buffer;
+}): TinyPNGError => {
+  const { status, headers } = response;
+  const data = parseBody(response.body);
   const body = (data && typeof data === 'object' ? data : {}) as {
     error?: string;
     message?: string;
   };
   const ErrorClass = getErrorClass(status);
 
-  return new ErrorClass(body.message || error.message, {
-    status,
-    type: body.error,
-    response: { status, data, headers: { ...headers } },
-    cause: error,
-  });
+  return new ErrorClass(
+    body.message || `Request failed with status code ${status}`,
+    {
+      status,
+      type: body.error,
+      response: { status, data, headers: { ...headers } },
+    },
+  );
 };
