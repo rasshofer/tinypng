@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import {
   AccountError,
   ClientError,
@@ -17,6 +17,9 @@ const ORIGINAL = Buffer.from('original image');
 const COMPRESSED = Buffer.from('small');
 
 const md5 = (data: Buffer) => createHash('md5').update(data).digest('hex');
+
+// Patterns always use forward slashes, even on Windows
+const posix = (path: string) => path.split(sep).join('/');
 
 const toResult = (data: Buffer): Result => ({
   data,
@@ -86,7 +89,10 @@ afterEach(async () => {
 describe('tinypng-cli', () => {
   it('prints the version', async () => {
     expect(await cli('--version')).toBe(0);
-    expect(output).toEqual(['1.0.0']);
+    expect(output).toEqual([
+      JSON.parse(await readFile(join(__dirname, '..', 'package.json'), 'utf8'))
+        .version,
+    ]);
   });
 
   it('prints the help', async () => {
@@ -203,6 +209,120 @@ describe('tinypng-cli', () => {
       expect(await cli(join(dir, 'a.png'))).toBe(0);
       expect(output.join('\n')).toContain('any further');
       expect(await readCache()).toEqual({});
+    });
+  });
+
+  describe('Patterns', () => {
+    it('compresses images matching glob patterns', async () => {
+      expect(await cli(`${posix(dir)}/**/*.{png,jpeg}`)).toBe(0);
+
+      expect(compressedFiles()).toEqual([
+        `${posix(dir)}/a.png`,
+        `${posix(dir)}/nested/c.jpeg`,
+      ]);
+    });
+
+    it('ignores non-images matching glob patterns', async () => {
+      expect(await cli(`${posix(dir)}/*.txt`)).toBe(0);
+
+      expect(compress).not.toHaveBeenCalled();
+      expect(output.join('\n')).toContain('No previously uncompressed');
+    });
+
+    it('prefers existing paths over glob patterns', async () => {
+      await mkdir(join(dir, '[draft]'));
+      await writeFile(join(dir, '[draft]', 'e.png'), ORIGINAL);
+
+      await cli(join(dir, '[draft]'));
+
+      expect(compressedFiles()).toEqual([`${join(dir, '[draft]')}/e.png`]);
+    });
+  });
+
+  describe('Output directory', () => {
+    let out: string;
+
+    beforeEach(() => {
+      out = join(home, 'out');
+    });
+
+    it('writes compressed images to the output directory', async () => {
+      expect(await cli(dir, '-r', '--out-dir', out)).toBe(0);
+
+      expect(await readFile(join(out, 'a.png'))).toEqual(COMPRESSED);
+      expect(await readFile(join(out, 'nested', 'c.jpeg'))).toEqual(COMPRESSED);
+      expect(await readFile(join(dir, 'a.png'))).toEqual(ORIGINAL);
+      expect(output.join('\n')).toContain(
+        `for \`${dir}/a.png\` → \`${join(out, 'a.png')}\``,
+      );
+    });
+
+    it('keeps paths relative to glob patterns', async () => {
+      await cli(`${posix(dir)}/*/*.jpeg`, '-o', out);
+
+      expect(await readFile(join(out, 'nested', 'c.jpeg'))).toEqual(COMPRESSED);
+    });
+
+    it('skips images already written to the output directory', async () => {
+      await cli(dir, '-o', out);
+      compress.mockClear();
+
+      expect(await cli(dir, '-o', out)).toBe(0);
+      expect(compress).not.toHaveBeenCalled();
+
+      await rm(join(out, 'a.png'));
+      await cli(dir, '-o', out);
+      expect(compressedFiles()).toEqual([`${dir}/a.png`]);
+    });
+
+    it('still compresses the originals afterwards', async () => {
+      await cli(dir, '-o', out);
+      compress.mockClear();
+
+      await cli(dir);
+
+      expect(compressedFiles()).toEqual([`${dir}/a.png`, `${dir}/b.JPG`]);
+    });
+
+    it('copies images that could not be compressed any further', async () => {
+      compress.mockResolvedValue(toResult(ORIGINAL));
+
+      expect(await cli(join(dir, 'a.png'), '-o', out)).toBe(0);
+      expect(await readFile(join(out, 'a.png'))).toEqual(ORIGINAL);
+      expect(output.join('\n')).toContain('any further, copied it');
+    });
+
+    it('ignores images within the output directory', async () => {
+      const nestedOut = join(dir, 'compressed');
+      await mkdir(nestedOut);
+      await writeFile(join(nestedOut, 'a.png'), COMPRESSED);
+
+      await cli(dir, '-r', '-o', nestedOut);
+
+      expect(compressedFiles()).toEqual([
+        `${dir}/a.png`,
+        `${dir}/b.JPG`,
+        `${dir}/nested/c.jpeg`,
+      ]);
+    });
+
+    it('refuses to write multiple images to the same file', async () => {
+      await writeFile(join(dir, 'nested', 'a.png'), ORIGINAL);
+
+      expect(
+        await cli(join(dir, 'a.png'), join(dir, 'nested', 'a.png'), '-o', out),
+      ).toBe(1);
+      expect(output.join('\n')).toContain('would both be written to');
+      expect(compress).not.toHaveBeenCalled();
+    });
+
+    it('shows the output files on dry runs', async () => {
+      await cli(join(dir, 'a.png'), '-o', out, '--dry-run');
+
+      expect(output.join('\n')).toContain(
+        `[DRY] Panda will run for \`${join(dir, 'a.png')}\` → \`${join(out, 'a.png')}\``,
+      );
+      await expect(readFile(join(out, 'a.png'))).rejects.toThrow();
     });
   });
 

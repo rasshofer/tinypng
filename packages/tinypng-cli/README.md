@@ -8,7 +8,7 @@
 npm install -g tinypng-cli
 ```
 
-Requires Node.js 22 or newer.
+Requires Node.js 22.17 or newer.
 
 ## Preamble
 
@@ -19,8 +19,8 @@ To use TinyPNG CLI, you need an API key for TinyPNG. You can get one at <https:/
 TinyPNG CLI allows you to provide your API key in three different ways. The more convenient one is to save the API key into a file called `.tinypng` within your home directory. You may also provide it via the `TINYPNG_API_KEY` environment variable (handy for build scripts and CI), or as an option while running the CLI. The option takes precedence over the environment variable, which takes precedence over the file.
 
 ```sh
-tinypng demo.png -k E99a18c4f8cb3EL5f2l08u368_922e03
-TINYPNG_API_KEY=E99a18c4f8cb3EL5f2l08u368_922e03 tinypng demo.png
+tinypng demo.png -k '<YOUR API KEY>'
+TINYPNG_API_KEY='<YOUR API KEY>' tinypng demo.png
 ```
 
 AVIF, WebP, JPEG, and PNG images are supported.
@@ -56,6 +56,18 @@ tinypng assets/img1 assets/img2
 tinypng assets/img/demo1.png assets/img/demo2.png
 ```
 
+Glob patterns are supported as well, which is handy on Windows (where wildcards aren't expanded by the shell) and for patterns like `**` in shells without `globstar`. Quote the pattern to keep your shell from expanding it. Hidden files and directories are skipped.
+
+```sh
+tinypng 'assets/**/*-1200.{png,jpg}' --width 1200
+```
+
+To keep the original images, use the `-o, --out-dir` flag. Compressed images are written to the given directory instead, keeping their paths relative to the given directory or pattern (`assets/compressed/icons/demo.png` for `assets/img/icons/demo.png` in this example). Images that can't be compressed any further are copied as they are, so the output directory always contains all images.
+
+```sh
+tinypng assets/img -r --out-dir assets/compressed
+```
+
 To resize an image, use the `--width` and/or `--height` flag. Providing only one of them scales the image proportionally, providing both fits the image within the given dimensions.
 
 ```sh
@@ -76,7 +88,7 @@ By default, this tool caches a map of all compressed images sent to the API in `
 tinypng . -r --cache /path/to/myCache.json
 ```
 
-Images are stored in the cache map relative to its location, so you may also commit a cache map within your project (e.g. `--cache tinypng.cache.json`) and share it with others.
+When using `--out-dir`, the cache map tracks the output files instead, so images are compressed again if their output file has been removed. Images are stored in the cache map relative to its location, so you may also commit a cache map within your project (e.g. `--cache tinypng.cache.json`) and share it with others.
 
 Images are compressed 5 at a time. To change this, use the `--concurrency` flag. Requests failing due to network errors, server errors, or rate limiting are retried up to 3 times with an increasing delay.
 
@@ -92,6 +104,10 @@ For converting images or storing them in the cloud, use the [`tinypng`](https://
 
 ## Changelog
 
+- 1.1.0
+  - Add support for glob patterns (e.g. `tinypng 'assets/**/*.png'`)
+  - Add `-o, --out-dir` option for keeping the original images
+  - Require Node.js 22.17 or newer
 - 1.0.0
   - Rewrite in TypeScript on top of the [`tinypng`](https://www.npmjs.com/package/tinypng) package
   - Require Node.js 22 or newer and drop all third-party dependencies in favor of Node.js built-ins

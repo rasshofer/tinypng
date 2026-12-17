@@ -1,8 +1,24 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import {
+  copyFile,
+  glob,
+  mkdir,
+  readFile,
+  readdir,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { parseArgs, styleText } from 'node:util';
 import {
@@ -24,9 +40,17 @@ export type Environment = {
 
 type CacheMap = Record<string, string>;
 
+type Image = {
+  file: string;
+  /** Path relative to the given directory or pattern, used for --out-dir */
+  relative: string;
+};
+
 type Method = ResizeConfig['method'];
 
 const IMAGE_PATTERN = /\.(png|jpe?g|webp|avif)$/i;
+
+const GLOB_PATTERN = /[*?[\]{}]/;
 
 const METHODS: Method[] = ['scale', 'fit', 'cover', 'thumb'];
 
@@ -35,7 +59,7 @@ const DEFAULT_CONCURRENCY = 5;
 const RETRIES = 3;
 
 const HELP = `Usage
-  tinypng <path>
+  tinypng <path|pattern> ...
 
 Example
   tinypng .
@@ -43,10 +67,14 @@ Example
   tinypng assets/img/test.png
   tinypng assets/img/test.jpg
   tinypng assets/img/test.webp
+  tinypng 'assets/**/*-1200.*' --width 1200
+  tinypng assets/img --out-dir assets/compressed
 
 Options
   -k, --key        Provide an API key. Defaults to $TINYPNG_API_KEY or ~/.tinypng
   -r, --recursive  Walk given directory recursively
+  -o, --out-dir    Write compressed images to a directory instead of
+                   overwriting the originals
   --width          Resize an image to a specified width
   --height         Resize an image to a specified height
   --method         Resize method (scale, fit, cover or thumb). Defaults to
@@ -103,11 +131,27 @@ const trimTrailingSeparators = (path: string): string => {
   return trimmed === '' || trimmed.endsWith(':') ? path : trimmed;
 };
 
+const toSegments = (path: string): string[] =>
+  path.split(sep).filter((segment) => segment !== '' && segment !== '.');
+
+const isHidden = (path: string): boolean =>
+  toSegments(path).some((segment) => segment.startsWith('.'));
+
+// The base of a pattern is everything before the first segment containing
+// wildcards, e.g. `assets` for `assets/*/*.png`
+const getPatternBase = (pattern: string): string => {
+  const segments = pattern.split(/[\\/]/);
+  const index = segments.findIndex((segment) => GLOB_PATTERN.test(segment));
+  return (
+    segments.slice(0, index).join('/') || (isAbsolute(pattern) ? '/' : '.')
+  );
+};
+
 const findImages = async (
   paths: string[],
   recursive: boolean,
-): Promise<string[]> => {
-  const images: string[] = [];
+): Promise<Image[]> => {
+  const images: Image[] = [];
 
   for (const path of paths) {
     const stats = await stat(path).catch(() => undefined);
@@ -129,21 +173,40 @@ const findImages = async (
           IMAGE_PATTERN.test(entry.name) &&
           !segments.some((segment) => segment.startsWith('.'))
         ) {
-          images.push(
-            `${directory.replace(/[\\/]$/, '')}/${segments.join('/')}`,
-          );
+          images.push({
+            file: `${directory.replace(/[\\/]$/, '')}/${segments.join('/')}`,
+            relative: segments.join('/'),
+          });
         }
       }
-    } else if (stats?.isFile() && IMAGE_PATTERN.test(basename(path))) {
-      images.push(path);
+    } else if (stats?.isFile()) {
+      if (IMAGE_PATTERN.test(basename(path))) {
+        images.push({ file: path, relative: basename(path) });
+      }
+    } else if (GLOB_PATTERN.test(path)) {
+      const base = getPatternBase(path);
+
+      for await (const match of glob(path)) {
+        const relativePath = relative(base, match);
+        if (
+          IMAGE_PATTERN.test(match) &&
+          !isHidden(relativePath) &&
+          (await stat(match)).isFile()
+        ) {
+          images.push({
+            file: match.split(sep).join('/'),
+            relative: relativePath.split(sep).join('/'),
+          });
+        }
+      }
     }
   }
 
-  const unique = new Map<string, string>();
+  const unique = new Map<string, Image>();
 
   for (const image of images) {
-    if (!unique.has(resolve(image))) {
-      unique.set(resolve(image), image);
+    if (!unique.has(resolve(image.file))) {
+      unique.set(resolve(image.file), image);
     }
   }
 
@@ -278,6 +341,7 @@ export const run = async (
       options: {
         key: { type: 'string', short: 'k' },
         recursive: { type: 'boolean', short: 'r' },
+        'out-dir': { type: 'string', short: 'o' },
         width: { type: 'string' },
         height: { type: 'string' },
         method: { type: 'string' },
@@ -340,23 +404,67 @@ export const run = async (
     values.cache?.trim() || join(home, '.tinypng.cache.json');
   const cacheMap = await readCacheMap(cacheMapLocation);
 
-  const images = await findImages(
-    positionals.length ? positionals : ['.'],
-    values.recursive ?? false,
+  const outDir = values['out-dir']?.trim() || undefined;
+
+  // Images previously written to the output directory are not compressed again
+  const images = (
+    await findImages(
+      positionals.length ? positionals : ['.'],
+      values.recursive ?? false,
+    )
+  ).filter(
+    ({ file }) =>
+      outDir === undefined ||
+      !resolve(file).startsWith(`${resolve(outDir)}${sep}`),
   );
+
+  const getTarget = ({ file, relative }: Image): string =>
+    outDir === undefined ? file : join(outDir, relative);
+
+  const targets = new Map<string, string>();
+
+  for (const image of images) {
+    const target = resolve(getTarget(image));
+    const existing = targets.get(target);
+
+    if (existing !== undefined) {
+      log(
+        styleText(
+          ['bold', 'red'],
+          `✘ \`${existing}\` and \`${image.file}\` would both be written to \`${getTarget(image)}\``,
+        ),
+      );
+      return 1;
+    }
+
+    targets.set(target, image.file);
+  }
+
+  // The cache map stores the checksum each input file will have on the next
+  // run for each output file, which is the compressed image when overwriting
+  // originals and the original image when writing to another directory
+  const isCached = async (image: Image): Promise<boolean> => {
+    const target = getTarget(image);
+    return (
+      cacheMap[getCacheKey(cacheMapLocation, target)] ===
+        (await md5(image.file)) &&
+      (outDir === undefined ||
+        (await stat(target).then(
+          () => true,
+          () => false,
+        )))
+    );
+  };
 
   const candidates = values.force
     ? images
     : (
         await Promise.all(
           images.map(async (image) =>
-            cacheMap[getCacheKey(cacheMapLocation, image)] ===
-            (await md5(image))
-              ? undefined
-              : image,
+            (await isCached(image)) ? undefined : image,
           ),
         )
-      ).filter((image): image is string => image !== undefined);
+      ).filter((image): image is Image => image !== undefined);
 
   if (candidates.length === 0) {
     log(
@@ -372,9 +480,17 @@ export const run = async (
 
   const selected = max >= 0 ? candidates.slice(0, max) : candidates;
 
+  const describeTarget = (image: Image): string =>
+    outDir === undefined ? '' : ` → \`${getTarget(image)}\``;
+
   if (dryRun) {
-    selected.forEach((file) => {
-      log(styleText('yellow', `[DRY] Panda will run for \`${file}\``));
+    selected.forEach((image) => {
+      log(
+        styleText(
+          'yellow',
+          `[DRY] Panda will run for \`${image.file}\`${describeTarget(image)}`,
+        ),
+      );
     });
     return 0;
   }
@@ -415,13 +531,28 @@ export const run = async (
   const results = await mapWithConcurrency(
     selected,
     concurrency,
-    async (file) => {
+    async (image) => {
+      const { file } = image;
+      const target = getTarget(image);
+
       try {
         const result = await compress(file);
 
+        if (outDir !== undefined) {
+          await mkdir(dirname(target), { recursive: true });
+        }
+
         if (result.data.length >= result.size) {
+          // The output directory should contain all images
+          if (outDir !== undefined) {
+            await copyFile(file, target);
+            cacheMap[getCacheKey(cacheMapLocation, target)] = await md5(file);
+          }
           log(
-            styleText('yellow', `✘ Couldn’t compress \`${file}\` any further`),
+            styleText(
+              'yellow',
+              `✘ Couldn’t compress \`${file}\` any further${outDir === undefined ? '' : `, copied it${describeTarget(image)}`}`,
+            ),
           );
           return true;
         }
@@ -429,13 +560,13 @@ export const run = async (
         const saved = result.size - result.data.length;
         const percentage = Math.round((saved / result.size) * 100);
 
-        await writeFile(file, result.data);
-        cacheMap[getCacheKey(cacheMapLocation, file)] = await md5(file);
+        await writeFile(target, result.data);
+        cacheMap[getCacheKey(cacheMapLocation, target)] = await md5(file);
 
         log(
           styleText(
             'green',
-            `✔ Panda just saved you ${styleText('bold', `${formatSize(saved)} (${percentage}%)`)} for \`${file}\``,
+            `✔ Panda just saved you ${styleText('bold', `${formatSize(saved)} (${percentage}%)`)} for \`${file}\`${describeTarget(image)}`,
           ),
         );
         return true;
